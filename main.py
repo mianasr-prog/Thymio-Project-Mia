@@ -29,21 +29,37 @@ class Main:
             3: (0, 1000)
         }
 
-        # Initialize vision
+        # =====================================================
+        #                     VISION INIT
+        # =====================================================
+        print("Initializing vision…")
         self.vision = Vision(self.world_points)
-        self.vision.update()
 
-        # Read robot, goal, obstacles
+        # On attend que la vision voie le robot (markers 10 & 11)
+        self.robot_coord = None
+        max_tries = 50  # ~2.5 s si on fait sleep(0.05)
+
+        for i in range(max_tries):
+            self.vision.update()
+            if self.vision.robot_pose is not None:
+                self.robot_coord = self.vision.robot_pose
+                break
+            print(f"[INIT] Robot not detected yet (try {i+1}/{max_tries})")
+            time.sleep(0.05)
+
+        # On lit goal et obstacles après quelques updates
         self.goal_coord = self.vision.goal
-        self.robot_coord = self.vision.robot_pose
         self.obstacles_coord = self.vision.obstacles
 
         print(f"Robot: {self.robot_coord}")
         print(f"Goal: {self.goal_coord}")
-        print(f"Obstacles: {len(self.obstacles_coord)} detected")
+        if self.obstacles_coord is not None:
+            print(f"Obstacles: {len(self.obstacles_coord)} detected")
+        else:
+            print("Obstacles: 0 detected")
 
         if not self.robot_coord:
-            raise RuntimeError("Robot not detected!")
+            raise RuntimeError("Robot not detected after waiting!")
         if not self.goal_coord:
             raise RuntimeError("Goal not detected!")
         if not self.obstacles_coord:
@@ -59,7 +75,7 @@ class Main:
             self.goal_coord,
             self.robot_coord[2],
             self.world_points,
-            robot_radius=220       # ✔️ TA VALEUR
+            robot_radius=120  # un peu plus petit qu’avant
         )
 
         self.graph, self.edges = self.planner.build_visibility()
@@ -68,7 +84,6 @@ class Main:
         if not self.path:
             raise RuntimeError("No valid path found!")
 
-        # ✔️ TON PRINT remis ici exactement comme tu l’avais
         print(f"Path computed: {len(self.path)} waypoints")
 
         self.planner.draw(self.edges, self.path)
@@ -87,7 +102,7 @@ class Main:
         theta0 = math.radians(self.robot_coord[2])
 
         self.loc_filter = LocalizationFilter(
-            axle_length=150.0,  # ✔️ TA VALEUR
+            axle_length=150.0,  # valeur Thymio (à tuner si besoin)
             x0=x0,
             y0=y0,
             theta0=theta0,
@@ -98,7 +113,7 @@ class Main:
         self.cam_traj = []
         self.ekf_traj = []
 
-        # NEW: To filter camera noise/bad jumps
+        # Pour filtrer les jumps de la caméra
         self.last_valid_cam = None
 
     # =====================================================
@@ -112,7 +127,7 @@ class Main:
     def filter_camera_pose(self, raw_pose):
         """
         Rejects camera jumps (bad detections, camera hidden, markers lost).
-        If rejected → return None → EKF uses only encoders (desired behavior).
+        If rejected → return None → EKF uses only encoders.
         """
         if raw_pose is None:
             return None
@@ -148,9 +163,9 @@ class Main:
         try:
             await self.node.lock()
             print("Robot locked!")
-        except Exception:
-            print("Robot is busy.")
-            return False
+        except Exception as e:
+            # On ne bloque plus le programme : on affiche juste un warning
+            print(f"⚠️ Could not lock robot, but proceeding anyway: {e}")
 
         await self.node.wait_for_variables({"prox.horizontal"})
         await self.node.wait_for_variables({"motor.left.speed", "motor.right.speed"})
@@ -162,15 +177,15 @@ class Main:
         try:
             await self.local_nav.set_motors(self.node, 0, 0)
             await self.node.unlock()
-        except:
+        except Exception:
             pass
 
     # =====================================================
     #                      MAIN LOOP
     # =====================================================
     async def run(self):
-        if not await self.connect_robot():
-            return
+        # On ne s’arrête plus si le lock échoue
+        await self.connect_robot()
 
         print("Starting navigation loop...")
 
@@ -199,7 +214,7 @@ class Main:
                     vL=vL,
                     vR=vR,
                     dt=dt,
-                    camera_pose=cam_pose   # ✔️ camera ignored when None
+                    camera_pose=cam_pose   # camera ignored when None
                 )
 
                 x_est, y_est, theta_est, _, _, _ = ekf_state
@@ -214,7 +229,7 @@ class Main:
                         self.node, self.client, self.vision
                     )
                 else:
-                    was_lifted = False   # ✔️ camera hidden → NO kidnapping
+                    was_lifted = False   # camera hidden → NO kidnapping
 
                 if was_lifted:
                     print("Recomputing path after kidnapping...")
@@ -227,6 +242,17 @@ class Main:
                     if not self.robot_coord:
                         continue
 
+                    # Recalage EKF sur la nouvelle pose caméra
+                    x0 = self.robot_coord[0]
+                    y0 = self.robot_coord[1]
+                    theta0 = math.radians(self.robot_coord[2])
+                    self.loc_filter = LocalizationFilter(
+                        axle_length=150.0,
+                        x0=x0,
+                        y0=y0,
+                        theta0=theta0,
+                    )
+
                     # Recompute path
                     self.planner = PathPlanner(
                         self.obstacles_coord,
@@ -234,7 +260,7 @@ class Main:
                         self.goal_coord,
                         self.robot_coord[2],
                         self.world_points,
-                        robot_radius=220   # ✔️ TA VALEUR
+                        robot_radius=120
                     )
                     self.graph, self.edges = self.planner.build_visibility()
                     self.path = self.planner.astar(self.graph, self.edges)
@@ -265,6 +291,11 @@ class Main:
     #                    SAVE & PLOT
     # =====================================================
     def save_and_plot(self):
+        # Si aucune donnée → on ne trace rien
+        if len(self.cam_traj) == 0 and len(self.ekf_traj) == 0:
+            print("[TEST] No trajectory data recorded, skipping save_and_plot.")
+            return
+
         cam_arr = np.array(self.cam_traj)
         ekf_arr = np.array(self.ekf_traj)
 
@@ -276,9 +307,12 @@ class Main:
         ekf = data["ekf"]
 
         fig, ax = plt.subplots()
-        if cam.size > 0:
+
+        if cam.ndim == 2 and cam.shape[0] > 0:
             ax.plot(cam[:, 0], cam[:, 1], "--", label="Caméra brute")
-        ax.plot(ekf[:, 0], ekf[:, 1], label="EKF filté")
+
+        if ekf.ndim == 2 and ekf.shape[0] > 0:
+            ax.plot(ekf[:, 0], ekf[:, 1], label="EKF filté")
 
         ax.set_xlabel("x [mm]")
         ax.set_ylabel("y [mm]")
@@ -297,4 +331,3 @@ if __name__ == "__main__":
         asyncio.run(app.run())
     finally:
         app.save_and_plot()
-
