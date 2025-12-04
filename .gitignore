@@ -1,0 +1,21 @@
+# Python cache folders
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.npz
+
+# Virtual environments
+venv/
+env/
+.venv/
+
+# VS Code
+.vscode/
+
+# Mac / Windows system files
+.DS_Store
+Thumbs.db
+
+global_navigation/visibility_graph.ipynb
+
